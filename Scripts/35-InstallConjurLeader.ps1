@@ -237,8 +237,35 @@ set +x
 # unit instead. Rootful equivalent of the doc's Step 11 (doc's shown example
 # was the rootless $HOME/.config/systemd/user variant).
 podman generate systemd --name `$containerName > /etc/systemd/system/`$containerName.service
+
+# Clean Postgres stop at host shutdown. The container's processes run in
+# their own scope (machine.slice/libpod-<id>.scope), which systemd stops in
+# parallel with this unit; podman-restart.service (if enabled) also runs
+# 'podman stop --all'. Either way Postgres was killed, left stale lock/pid
+# files, and could stay down on the next boot (lab, 2026-12-10). This oneshot
+# is ordered after the service, podman-restart and the scope, so at shutdown
+# it stops FIRST and runs 'sv stop pg' inside the still running container.
+# The scope name holds the container ID: re-run this step if the container
+# is recreated by other means.
+cid=`$(podman inspect --format '{{.Id}}' `$containerName)
+cat > /etc/systemd/system/`$containerName-pg-stop.service <<UNIT
+[Unit]
+Description=Stop Postgres inside the `$containerName container cleanly at shutdown
+After=`$containerName.service podman-restart.service libpod-`$cid.scope
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=-/usr/bin/podman exec `$containerName sv -w 120 stop pg
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 systemctl daemon-reload
 systemctl enable `$containerName.service
+systemctl enable --now `$containerName-pg-stop.service
 
 # firewalld ships enabled on RHEL 9.8, default zone only allows the ssh
 # service - podman --publish still routes inbound traffic through the host's

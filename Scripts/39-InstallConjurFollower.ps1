@@ -53,24 +53,46 @@
          a real incident found 2026-07-31 when a host reboot wiped an entire
          live cluster this way)
       5. Seed transfer: `evoke seed follower <shared-follower-fqdn>
-         <cluster-fqdn>` on the Leader, piped via SSH into `evoke unpack
-         seed -` on the Follower - same host-mediated pipe pattern as
-         Standby.
+         <cluster-fqdn>` on the Leader, piped via SSH into a root-only
+         file on the Follower host (not straight into `evoke unpack`).
       6. Same known appliance tar/symlink bug as Standby (see Scripts\38's
-         header for the full root-cause writeup) - re-run the exact tar
-         command evoke logged, tolerate only `Cannot change mode` stderr,
-         verify the file set landed.
+         header for the full root-cause writeup): run `evoke unpack seed`
+         from that file, then copy the file into the container and re-run
+         the exact tar command evoke logged, tolerating only the known
+         `Cannot change mode` noise; shred the seed file; verify the file
+         set landed. The host-side copy is needed because evoke now deletes
+         `/dev/shm/seed-file` after its tar error (seen 2026-12-10), so the
+         workaround had nothing left to extract.
       7. Copy the Leader's native-encryption master key to the Follower
          (same key everywhere).
       8. `evoke keys exec -m <master.key> -- evoke configure follower`
-      9. Verify health on the Follower (`role: follower`, an active entry
-         under `logical_replication_status.subscriptions`)
+      9. With -Reseed: carry the old container's CONJUR_AUTHENTICATORS env
+         over into `authenticators:` in the host conjur.yml + `evoke
+         configuration apply` (the new container is created without env).
+     10. Verify health on the Follower (`role: follower`) and that the
+         subscription actually receives data (`received_lsn` not null) -
+         a Follower whose Leader-side slot is gone still reports ok:true.
+
+    The key-file check accepts plain (`*.key`) and encrypted (`*.key.enc`)
+    keys: after the 2026-11-25 certificate rotation (Script 36) the
+    Leader's keys are plain, so the seed carries plain keys.
 
     Idempotent via the container's own `/opt/conjur/etc/role` file, same
-    mechanism as Scripts\38.
+    mechanism as Scripts\38: an already configured Follower is left alone.
+
+    -Reseed rebuilds an existing Follower from a fresh seed, e.g. when its
+    replication slot on the Leader is gone (Follower log: `replication slot
+    "follower_<id>_full" does not exist`, health shows `received_lsn: null`).
+    The old container is NOT deleted: it is stopped, its systemd unit
+    disabled, and it is renamed `<name>-old-<timestamp>`; its inspect JSON,
+    unit file and a tar of /opt/cyberark/<name> go to
+    /root/conjur-prereseed-<timestamp>/ on the Follower. Remove both by hand
+    once the new container is verified. Run against CONJUR-F01 on 2026-12-10.
 .EXAMPLE
     .\39-InstallConjurFollower.ps1 -FollowerVMName CONJUR-F01
     .\39-InstallConjurFollower.ps1 -FollowerVMName CONJUR-F02
+.EXAMPLE
+    .\39-InstallConjurFollower.ps1 -FollowerVMName CONJUR-F01 -Reseed
 .NOTES
     Prerequisites: Leader fully configured and healthy. Leader's native
     master key backed up at Config\ConjurSecrets\CONJUR-L01-master.key
@@ -88,7 +110,8 @@ param(
     [string]  $GuestUser       = "root",
     [string]  $GuestPass       = "Cyberark1",
     [string]  $MasterKeyPath   = "$PSScriptRoot\..\Config\ConjurSecrets\CONJUR-L01-master.key",
-    [string]  $RemoteApplianceTarball = "/tmp/conjur-appliance-Rls-v13.9.0.tar.gz"
+    [string]  $RemoteApplianceTarball = "/tmp/conjur-appliance-Rls-v13.9.0.tar.gz",
+    [switch]  $Reseed
 )
 
 $ErrorActionPreference = 'Stop'
@@ -197,11 +220,50 @@ if ($containerExists) {
     $role = (Get-GuestFileText -Vmx $followerVmx -RemotePath $roleMarker)
     Invoke-VMRun -Arguments @("-gu",$GuestUser,"-gp",$GuestPass,
         "runProgramInGuest",$followerVmx,"/bin/bash","-c","rm -f $roleMarker") -NoThrow | Out-Null
-    if ($role -and $role.Trim() -eq 'follower') {
-        Write-Host "  $FollowerVMName already configured as follower - nothing to do." -ForegroundColor Yellow
+    if ($role -and $role.Trim() -eq 'follower' -and -not $Reseed) {
+        Write-Host "  $FollowerVMName already configured as follower - nothing to do (use -Reseed to rebuild it from a fresh seed)." -ForegroundColor Yellow
         exit 0
     }
-    Write-Host "  container '$ContainerName' exists but role is not yet 'follower' (got: '$($role.Trim())') - continuing from seed transfer." -ForegroundColor Yellow
+    if (-not $Reseed) {
+        Write-Host "  container '$ContainerName' exists but role is not yet 'follower' (got: '$("$role".Trim())') - continuing from seed transfer." -ForegroundColor Yellow
+    }
+}
+
+# ------------------------------------------------------------------
+# -Reseed: park the existing container (stop, disable unit, rename) and
+# back up what it carried, so the steps below build a fresh one.
+# ------------------------------------------------------------------
+$oldAuthenticators = $null
+if ($Reseed -and $containerExists) {
+    Write-Host "`n[0] -Reseed: parking the existing container '$ContainerName'" -ForegroundColor Cyan
+    $marker0   = "/tmp/conjur_follower_park_ok_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    $result0   = "/tmp/conjur_follower_park_result_$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
+    $parkScript = @"
+#!/bin/bash
+set -e
+stamp=`$(date +%Y%m%d-%H%M%S)
+backup=/root/conjur-prereseed-`$stamp
+mkdir -p `$backup
+podman inspect $ContainerName > `$backup/container-inspect.json
+if [ -f /etc/systemd/system/$ContainerName.service ]; then cp /etc/systemd/system/$ContainerName.service `$backup/; fi
+tar czf `$backup/opt-cyberark-$ContainerName.tgz -C /opt/cyberark $ContainerName
+systemctl disable --now $ContainerName.service 2>/dev/null || true
+podman stop -t 30 $ContainerName 2>/dev/null || true
+podman rename $ContainerName $ContainerName-old-`$stamp
+envline=`$(podman inspect $ContainerName-old-`$stamp --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^CONJUR_AUTHENTICATORS=' || true)
+{ echo "BACKUP=`$backup"; echo "OLD=$ContainerName-old-`$stamp"; echo "`$envline"; } > $result0
+touch $marker0
+"@
+    Invoke-GuestScriptChecked -Vmx $followerVmx -ScriptText $parkScript -Marker $marker0 -Label "Park existing container" -TimeoutSec 180
+    $parkResult = Get-GuestFileText -Vmx $followerVmx -RemotePath $result0
+    Invoke-VMRun -Arguments @("-gu",$GuestUser,"-gp",$GuestPass,
+        "runProgramInGuest",$followerVmx,"/bin/bash","-c","rm -f $marker0 $result0") -NoThrow | Out-Null
+    foreach ($line in ($parkResult -split "`r?`n")) {
+        if ($line -match '^CONJUR_AUTHENTICATORS=(.+)$') { $oldAuthenticators = $Matches[1].Trim() }
+    }
+    Write-Host ("  [OK] " + (($parkResult -split "`r?`n" | Where-Object { $_ -match '^(BACKUP|OLD)=' }) -join '  ')) -ForegroundColor Green
+    if ($oldAuthenticators) { Write-Host "  old container enabled authenticators via env: $oldAuthenticators (carried over to conjur.yml after configure)" -ForegroundColor DarkGray }
+    $containerExists = $false
 }
 
 # ------------------------------------------------------------------
@@ -274,8 +336,35 @@ podman run \
   `$imageRef
 
 podman generate systemd --name `$containerName > /etc/systemd/system/`$containerName.service
+
+# Clean Postgres stop at host shutdown. The container's processes run in
+# their own scope (machine.slice/libpod-<id>.scope), which systemd stops in
+# parallel with this unit; podman-restart.service (if enabled) also runs
+# 'podman stop --all'. Either way Postgres was killed, left stale lock/pid
+# files, and could stay down on the next boot (lab, 2026-12-10). This oneshot
+# is ordered after the service, podman-restart and the scope, so at shutdown
+# it stops FIRST and runs 'sv stop pg' inside the still running container.
+# The scope name holds the container ID: re-run this step if the container
+# is recreated by other means.
+cid=`$(podman inspect --format '{{.Id}}' `$containerName)
+cat > /etc/systemd/system/`$containerName-pg-stop.service <<UNIT
+[Unit]
+Description=Stop Postgres inside the `$containerName container cleanly at shutdown
+After=`$containerName.service podman-restart.service libpod-`$cid.scope
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=-/usr/bin/podman exec `$containerName sv -w 120 stop pg
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 systemctl daemon-reload
 systemctl enable `$containerName.service
+systemctl enable --now `$containerName-pg-stop.service
 
 touch $marker3
 "@
@@ -289,63 +378,69 @@ touch $marker3
 
 # ------------------------------------------------------------------
 # Seed transfer - uses the SHARED Follower group identity, not this
-# node's own name. Always attempted, always fails at the tar step
-# (known appliance bug, see header). Failure here is expected.
+# node's own name. The seed goes into a root-only file on the Follower
+# host first: evoke unpack deletes its own /dev/shm/seed-file copy when
+# it hits the known tar error, so the workaround below needs its own copy.
 # ------------------------------------------------------------------
-Write-Host "`n[4] Seed transfer (Leader -> Follower, shared identity $followerFqdn, expect the known tar warning)" -ForegroundColor Cyan
+Write-Host "`n[4] Seed transfer (Leader -> Follower host file, shared identity $followerFqdn)" -ForegroundColor Cyan
+$seedHostFile = "/root/conjur-seed-$([guid]::NewGuid().ToString('N').Substring(0,8)).tar"
 $seedCmd = "podman exec $ContainerName evoke seed follower $followerFqdn $clusterFqdn"
-$unpackCmd = "podman exec -i $ContainerName evoke unpack seed -"
-& ssh.exe @sshOpts "root@$leaderIP" $seedCmd | & ssh.exe @sshOpts "root@$followerIP" $unpackCmd
-Write-Host "  (seed pipe completed - checking staged content directly, not this command's exit code)" -ForegroundColor DarkGray
+$saveCmd = "umask 077; cat > $seedHostFile; stat -c %s $seedHostFile"
+$seedSize = & ssh.exe @sshOpts "root@$leaderIP" $seedCmd | & ssh.exe @sshOpts "root@$followerIP" $saveCmd
+$seedSize = "$($seedSize | Select-Object -Last 1)".Trim()
+if (-not ($seedSize -match '^\d+$') -or [int]$seedSize -lt 1024) {
+    & ssh.exe @sshOpts "root@$followerIP" "rm -f $seedHostFile" | Out-Null
+    throw "Seed transfer to $FollowerVMName failed (size reported: '$seedSize'). Check SSH to both nodes and that the follower cert for $followerFqdn is imported on the Leader (Script 36)."
+}
+Write-Host "  [OK] seed staged on the Follower host ($seedSize bytes, root-only)" -ForegroundColor Green
 
 # ------------------------------------------------------------------
-# Manual tar workaround - re-run the exact tar command evoke logged,
-# tolerate ONLY "Cannot change mode" stderr lines, verify completeness.
+# Unpack: the official `evoke unpack seed` first (on 13.9 it still fails
+# at the tar/symlink step and removes its copy), then the manual tar
+# workaround from the host file. Only the known tar noise is tolerated.
+# The seed file is shredded whatever happens.
 # ------------------------------------------------------------------
-Write-Host "`n[5] Manual seed extraction (working around the tar/symlink appliance bug)" -ForegroundColor Cyan
+Write-Host "`n[5] Unpack seed (evoke unpack + manual tar workaround for the tar/symlink appliance bug)" -ForegroundColor Cyan
 $marker5 = "/tmp/conjur_follower_extract_ok_$([guid]::NewGuid().ToString('N').Substring(0,8))"
 $extractScript = @"
 #!/bin/bash
 set -e
-if ! podman exec $ContainerName test -f /dev/shm/seed-file; then
-  echo "SEED_FILE_MISSING" > /tmp/conjur_extract_result.txt
-  touch $marker5
-  exit 0
-fi
-podman exec $ContainerName bash -c "tar --exclude /opt/conjur/etc/VERSION --exclude /opt/conjur/etc/PAS_RELEASE --exclude /opt/conjur/etc/role --exclude 'ui.key*' -x --exclude='*.conf*' -f '/dev/shm/seed-file' -C / 2> /tmp/tar_stderr.log; grep -v 'Cannot change mode' /tmp/tar_stderr.log > /tmp/tar_stderr_filtered.log || true"
+seed=$seedHostFile
+trap 'shred -u "`$seed" 2>/dev/null || rm -f "`$seed"; podman exec $ContainerName rm -f /dev/shm/seed-file 2>/dev/null || true' EXIT
+podman exec -i $ContainerName evoke unpack seed - < "`$seed" > /tmp/conjur_unpack_out.txt 2>&1 || true
+podman cp "`$seed" ${ContainerName}:/dev/shm/seed-file
+podman exec $ContainerName bash -c "tar --exclude /opt/conjur/etc/VERSION --exclude /opt/conjur/etc/PAS_RELEASE --exclude /opt/conjur/etc/role --exclude 'ui.key*' -x --exclude='*.conf*' -f '/dev/shm/seed-file' -C / 2> /tmp/tar_stderr.log; grep -v -e 'Cannot change mode' -e 'Removing leading' -e 'Exiting with failure status due to previous errors' /tmp/tar_stderr.log > /tmp/tar_stderr_filtered.log || true"
 podman exec $ContainerName cat /tmp/tar_stderr_filtered.log > /tmp/conjur_extract_result.txt
 touch $marker5
 "@
-Invoke-GuestScriptChecked -Vmx $followerVmx -ScriptText $extractScript -Marker $marker5 -Label "Manual seed extraction" -TimeoutSec 60
+Invoke-GuestScriptChecked -Vmx $followerVmx -ScriptText $extractScript -Marker $marker5 -Label "Seed unpack" -TimeoutSec 120
 $extractResult = (Get-GuestFileText -Vmx $followerVmx -RemotePath "/tmp/conjur_extract_result.txt")
 Invoke-VMRun -Arguments @("-gu",$GuestUser,"-gp",$GuestPass,
-    "runProgramInGuest",$followerVmx,"/bin/bash","-c","rm -f $marker5 /tmp/conjur_extract_result.txt") -NoThrow | Out-Null
+    "runProgramInGuest",$followerVmx,"/bin/bash","-c","rm -f $marker5 /tmp/conjur_extract_result.txt /tmp/conjur_unpack_out.txt") -NoThrow | Out-Null
 
-if ($extractResult -match 'SEED_FILE_MISSING') {
-    throw "No seed file staged on $FollowerVMName (/dev/shm/seed-file inside the container) - the SSH seed pipe from the Leader did not deliver content. Check SSH connectivity/auth to both nodes and re-run."
-}
 if ($extractResult -and $extractResult.Trim()) {
     throw "Seed extraction produced unexpected stderr (not just the known symlink-chmod noise) - stopping before configure follower. Output:`n$extractResult"
 }
-Write-Host "  [OK] extraction stderr contains only the known symlink-chmod noise" -ForegroundColor Green
+Write-Host "  [OK] extraction stderr contains only the known symlink-chmod noise; seed file shredded" -ForegroundColor Green
 
-# Verify the expected file set actually landed (matches F01/F02 validation)
+# Verify the expected file set actually landed. Keys may be plain or
+# natively encrypted (*.enc) - the seed carries whatever the Leader has.
 $verifyMarker = "/tmp/conjur_follower_verify_ok_$([guid]::NewGuid().ToString('N').Substring(0,8))"
 $verifyScript = @"
 #!/bin/bash
 set -e
-podman exec $ContainerName bash -c "find /opt/conjur/etc/ssl -type f -name '*.key.enc' | wc -l; find /opt/conjur/etc/ssl -type l | wc -l" > /tmp/conjur_verify_result.txt
+podman exec $ContainerName bash -c "ls /opt/conjur/etc/ssl/$followerFqdn.key /opt/conjur/etc/ssl/$followerFqdn.key.enc 2>/dev/null | wc -l; find /opt/conjur/etc/ssl -type l | wc -l; ls /opt/conjur/etc/possum.key /opt/conjur/etc/possum.key.enc 2>/dev/null | wc -l" > /tmp/conjur_verify_result.txt
 touch $verifyMarker
 "@
 Invoke-GuestScriptChecked -Vmx $followerVmx -ScriptText $verifyScript -Marker $verifyMarker -Label "Verify extracted file set" -TimeoutSec 30
 $verifyResult = (Get-GuestFileText -Vmx $followerVmx -RemotePath "/tmp/conjur_verify_result.txt")
 Invoke-VMRun -Arguments @("-gu",$GuestUser,"-gp",$GuestPass,
     "runProgramInGuest",$followerVmx,"/bin/bash","-c","rm -f $verifyMarker /tmp/conjur_verify_result.txt") -NoThrow | Out-Null
-$counts = $verifyResult -split "`n" | Where-Object { $_.Trim() -match '^\d+$' } | ForEach-Object { [int]$_.Trim() }
-if ($counts.Count -lt 2 -or $counts[0] -lt 1 -or $counts[1] -lt 3) {
-    throw "Extracted file set looks incomplete on $FollowerVMName (expected >=1 .key.enc file and >=3 symlinks under /opt/conjur/etc/ssl, got: $verifyResult) - do not proceed to configure follower."
+$counts = @($verifyResult -split "`n" | Where-Object { $_.Trim() -match '^\d+$' } | ForEach-Object { [int]$_.Trim() })
+if ($counts.Count -lt 3 -or $counts[0] -lt 1 -or $counts[1] -lt 3 -or $counts[2] -lt 1) {
+    throw "Extracted file set looks incomplete on $FollowerVMName (expected the $followerFqdn key, >=3 symlinks under /opt/conjur/etc/ssl and possum.key, plain or .enc; got: $verifyResult) - do not proceed to configure follower."
 }
-Write-Host "  [OK] expected file set present ($($counts[0]) key.enc files, $($counts[1]) symlinks)" -ForegroundColor Green
+Write-Host "  [OK] expected file set present (follower key, $($counts[1]) symlinks, data key)" -ForegroundColor Green
 
 # ------------------------------------------------------------------
 # Copy the Leader's master key + configure as follower
@@ -380,14 +475,68 @@ if ($configureLog -notmatch 'Configuration successful') {
 }
 
 # ------------------------------------------------------------------
-# Verify
+# -Reseed: the new container has no CONJUR_AUTHENTICATORS env. Carry the
+# old list over into the host conjur.yml (`authenticators:` key; the
+# commented `conjur_authenticators:` in the shipped file is not read) and
+# apply it. Skipped when conjur.yml already has the key.
 # ------------------------------------------------------------------
-Invoke-VMRun -Arguments @("-gu",$GuestUser,"-gp",$GuestPass,
-    "runProgramInGuest",$followerVmx,"/bin/bash","-c","curl -sk https://localhost/health > /tmp/conjur_health_out.txt 2>&1") -NoThrow | Out-Null
-$health = (Get-GuestFileText -Vmx $followerVmx -RemotePath "/tmp/conjur_health_out.txt")
-Invoke-VMRun -Arguments @("-gu",$GuestUser,"-gp",$GuestPass,
-    "runProgramInGuest",$followerVmx,"/bin/bash","-c","rm -f /tmp/conjur_health_out.txt") -NoThrow | Out-Null
-Write-Host "`nHealth check:" -ForegroundColor Cyan
-Write-Host $health -ForegroundColor Gray
+if ($oldAuthenticators) {
+    Write-Host "`n[8] Carry authenticators over to conjur.yml: $oldAuthenticators" -ForegroundColor Cyan
+    $authList   = ($oldAuthenticators -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9/_.-]+$' })
+    $authYaml   = ($authList | ForEach-Object { "  - $_" }) -join "`n"
+    $marker8    = "/tmp/conjur_follower_authn_ok_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    $result8    = "/tmp/conjur_follower_authn_result_$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
+    $authScript = @"
+#!/bin/bash
+set -e
+f=/opt/cyberark/$ContainerName/config/conjur.yml
+if [ -f "`$f" ] && grep -q '^authenticators:' "`$f"; then
+  echo "KEY_EXISTS" > $result8
+else
+  cat >> "`$f" <<'YML'
+
+# Added by 39-InstallConjurFollower.ps1 -Reseed: replaces the old container env CONJUR_AUTHENTICATORS.
+authenticators:
+$authYaml
+YML
+  podman exec $ContainerName evoke configuration apply > /dev/null 2>&1
+  sleep 5
+  curl -sk https://localhost/info | python3 -c 'import sys,json; print(",".join(json.load(sys.stdin)["authenticators"]["enabled"]))' > $result8
+fi
+touch $marker8
+"@
+    Invoke-GuestScriptChecked -Vmx $followerVmx -ScriptText $authScript -Marker $marker8 -Label "Authenticators in conjur.yml" -TimeoutSec 180
+    $authResult = "$(Get-GuestFileText -Vmx $followerVmx -RemotePath $result8)".Trim()
+    Invoke-VMRun -Arguments @("-gu",$GuestUser,"-gp",$GuestPass,
+        "runProgramInGuest",$followerVmx,"/bin/bash","-c","rm -f $marker8 $result8") -NoThrow | Out-Null
+    if ($authResult -eq 'KEY_EXISTS') {
+        Write-Warning "conjur.yml already has an 'authenticators:' key - left unchanged. Check it covers: $oldAuthenticators"
+    } else {
+        $missing = $authList | Where-Object { ($authResult -split ',') -notcontains $_ }
+        if ($missing) { Write-Warning "Authenticators not enabled after apply: $($missing -join ', ') (enabled: $authResult)" }
+        else { Write-Host "  [OK] enabled: $authResult" -ForegroundColor Green }
+    }
+}
+
+# ------------------------------------------------------------------
+# Verify: health, then real replication. A Follower whose slot on the
+# Leader is missing still says ok:true; received_lsn stays null.
+# ------------------------------------------------------------------
+Write-Host "`n[9] Verify health and replication" -ForegroundColor Cyan
+$healthPy = 'import sys,json; d=json.load(sys.stdin); s=(d.get("database",{}).get("logical_replication_status",{}).get("subscriptions") or [{}])[0]; print("ok=%s role=%s subscription=%s received_lsn=%s" % (d.get("ok"), d.get("role"), s.get("name"), s.get("received_lsn")))'
+$healthLine = $null
+for ($i = 0; $i -lt 12; $i++) {
+    $healthLine = "$(& ssh.exe @sshOpts "root@$followerIP" "curl -sk https://localhost/health | python3 -c '$healthPy'" 2>$null)".Trim()
+    if ($healthLine -match 'received_lsn=\d') { break }
+    Start-Sleep 10
+}
+Write-Host "  $healthLine" -ForegroundColor Gray
+if ($healthLine -notmatch 'role=follower') {
+    Write-Warning "$FollowerVMName does not report role=follower - check the container log."
+} elseif ($healthLine -notmatch 'received_lsn=\d') {
+    Write-Warning "$FollowerVMName is configured but not receiving data (received_lsn null after 2 min). Check the Follower log for 'replication slot ... does not exist' and that CONJUR-APP01 (conjur-cluster) is up."
+} else {
+    Write-Host "  [OK] follower is replicating" -ForegroundColor Green
+}
 
 Write-Host "`nDone." -ForegroundColor Cyan
