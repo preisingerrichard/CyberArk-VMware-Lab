@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-10
+
 ### Added
 - `Scripts\39-InstallConjurFollower.ps1 -Reseed`: rebuilds an existing Follower from a fresh seed. The old container is stopped, its unit disabled, and it is renamed with a timestamp; a backup of its settings and config folder is kept on the Follower. An authenticator list from the old container's `CONJUR_AUTHENTICATORS` variable is moved into `authenticators:` in `conjur.yml`. The script now ends with a replication check (`received_lsn`), because a Follower whose replication slot is gone still reports healthy. Run end to end with `-Reseed` against the lab cluster on 2026-12-10.
 
@@ -126,6 +128,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Master orchestrator `Deploy-Lab.ps1` with per-step execution.
 - Teardown script and helper modules.
 
+[1.7.1]: #171---2026-12-10
 [1.7.0]: #170---2026-11-22
 [1.6.0]: #160---2026-07-30
 [1.5.0]: #150---2026-07-30
